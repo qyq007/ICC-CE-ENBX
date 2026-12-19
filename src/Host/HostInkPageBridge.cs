@@ -32,6 +32,7 @@ internal sealed class HostInkPageBridge
     private MethodInfo? _clearHistoryMethod;
     private MethodInfo? _lockInkForSlideMethod;
     private bool _available;
+    private bool _documentActive;
     private int _currentPage;
 
     public HostInkPageBridge(Plugin plugin)
@@ -46,6 +47,10 @@ internal sealed class HostInkPageBridge
         if (_available && ReferenceEquals(_mainWindow, mainWindow)) return true;
 
         _mainWindow = mainWindow;
+        _timeMachine = null;
+        _inkManager = null;
+        _clearHistoryMethod = null;
+        _lockInkForSlideMethod = null;
         var type = mainWindow.GetType();
         const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
@@ -68,8 +73,10 @@ internal sealed class HostInkPageBridge
     {
         Run(() =>
         {
+            if (_documentActive) return;
             _pageInk.Clear();
             _currentPage = DesktopPage;
+            _documentActive = true;
             SwitchPageCore(firstPage);
         });
     }
@@ -81,8 +88,15 @@ internal sealed class HostInkPageBridge
     {
         Run(() =>
         {
+            if (!_documentActive) return;
             var canvas = GetCanvas();
-            if (canvas == null) return;
+            if (canvas == null)
+            {
+                _currentPage = DesktopPage;
+                _pageInk.Clear();
+                _documentActive = false;
+                return;
+            }
 
             SavePage(_currentPage, canvas.Strokes);
             ClearCanvas();
@@ -91,12 +105,13 @@ internal sealed class HostInkPageBridge
 
             _currentPage = DesktopPage;
             _pageInk.Clear();
+            _documentActive = false;
         });
     }
 
     private void SwitchPageCore(int page)
     {
-        if (page <= 0 || page == _currentPage) return;
+        if (!_documentActive || page <= 0 || page == _currentPage) return;
 
         var canvas = GetCanvas();
         if (canvas == null) return;
@@ -116,7 +131,8 @@ internal sealed class HostInkPageBridge
 
     private void SavePage(int page, StrokeCollection? strokes)
     {
-        if (page <= 0 || strokes == null) return;
+        // 桌面页（0）必须在进入播放时保存，退出后据此还原播放前的墨迹。
+        if (page < 0 || strokes == null) return;
         if (strokes.Count == 0)
         {
             _pageInk.Remove(page);
@@ -188,7 +204,15 @@ internal sealed class HostInkPageBridge
             return;
         }
 
-        dispatcher.InvokeAsync(() => Guard(action));
+        try
+        {
+            // 同步切回 UI 线程，保证进入/翻页/退出的墨迹操作严格按顺序执行。
+            dispatcher.Invoke(() => Guard(action));
+        }
+        catch (Exception ex)
+        {
+            _plugin.LogBridge("调度墨迹分页操作失败：" + ex.Message);
+        }
     }
 
     private void Guard(Action action)

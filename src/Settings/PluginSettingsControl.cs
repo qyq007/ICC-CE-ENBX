@@ -71,6 +71,24 @@ public sealed class PluginSettingsControl : UserControl
         cardSwipe.Content = _swipeNavigationSwitch;
         stackPanel.Children.Add(cardSwipe);
 
+        // Card 3: 进入课件后自动开启批注模式
+        var autoAnnotationSwitch = new ModernControls.ToggleSwitch
+        {
+            IsOn = _plugin.Settings.AutoEnterAnnotationMode
+        };
+        autoAnnotationSwitch.Toggled += (_, _) =>
+        {
+            _plugin.Settings.AutoEnterAnnotationMode = autoAnnotationSwitch.IsOn;
+            _plugin.SaveSettings();
+        };
+        stackPanel.Children.Add(new ModernControls.SettingsCard
+        {
+            Header = "进入课件后自动开启批注模式",
+            Description = "开始播放课件时自动切换到画笔（批注）模式，便于直接书写；退出播放后恢复到播放前的工具。",
+            Content = autoAnnotationSwitch,
+            Margin = new Thickness(0, 0, 0, 4)
+        });
+
         var lazySwitch = new ModernControls.ToggleSwitch
         {
             IsOn = _plugin.Settings.CloudLazyLoadingEnabled

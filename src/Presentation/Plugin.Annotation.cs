@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Reflection;
+using System.Windows;
 using Ink_Canvas.Plugins;
 
 namespace ICC.CE.ENBX;
@@ -10,6 +11,10 @@ public sealed partial class Plugin
     private object? _annotationState;
     private PropertyInfo? _annotationStatusProperty;
     private string _annotationSessionId = "";
+    /// <summary>宿主是否已接管外部批注（新宿主）。接管后墨迹由网页按页管理，不再走宿主画布分页桥。</summary>
+    private bool _externalAnnotationActive;
+    private bool _autoEnteredAnnotationMode;
+    private string? _toolModeBeforePresentation;
 
     /// <summary>
     /// 宿主较新时（SDK 暴露 SupportsExternalAnnotation / AnnotationStateChanged / AnnotationCommand /
@@ -21,8 +26,10 @@ public sealed partial class Plugin
         _annotationDescriptor = descriptor;
         _annotationState = null;
         _annotationStatusProperty = null;
+        _externalAnnotationActive = TryConfigureExternalAnnotation(descriptor);
+        _autoEnteredAnnotationMode = false;
 
-        if (!TryConfigureExternalAnnotation(descriptor))
+        if (!_externalAnnotationActive)
         {
             HostPlaybackSelectionBridge.Configure(descriptor, active => _webView?.SetElementSelection(active),
                 message => _host?.Log(message));
@@ -180,6 +187,92 @@ public sealed partial class Plugin
         if (property == null || !property.CanWrite) return;
         if (value == null || property.PropertyType.IsInstanceOfType(value))
             property.SetValue(target, value);
+    }
+
+    /// <summary>
+    /// 用户开启“进入课件后自动开启批注模式”时，在播放开始后切到画笔（批注）模式。
+    /// 宿主更新放映状态可能晚于这里，因此稍后再确认一次工具模式，避免被异步流程覆盖。
+    /// </summary>
+    private void EnterHostAnnotationModeOnBegin()
+    {
+        var mainWindow = GetHostMainWindow();
+        if (mainWindow == null) return;
+        try
+        {
+            mainWindow.Dispatcher.BeginInvoke(new Action(() => _ = ApplyAutoEnterAnnotationModeAsync(mainWindow)),
+                System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        }
+        catch (Exception ex)
+        {
+            _host?.LogError("Failed to schedule automatic annotation mode after presentation begin.", ex);
+        }
+    }
+
+    private async Task ApplyAutoEnterAnnotationModeAsync(Window mainWindow)
+    {
+        try
+        {
+            if (!_presentationActive || !_hostOverlayApplied) return;
+            if (ApplyHostAnnotationMode(mainWindow, enterAnnotation: true))
+                _autoEnteredAnnotationMode = true;
+            try { await Task.Delay(300); } catch { return; }
+            if (!_presentationActive || !_hostOverlayApplied) return;
+            var mode = GetHostMemberValue(mainWindow, "_currentToolMode") as string;
+            if (mode == null || string.Equals(mode, "pen", StringComparison.OrdinalIgnoreCase))
+                return;
+            if (ApplyHostAnnotationMode(mainWindow, enterAnnotation: true))
+                _autoEnteredAnnotationMode = true;
+        }
+        catch (Exception ex)
+        {
+            _host?.LogError("Failed to enable annotation mode automatically.", ex);
+        }
+    }
+
+    /// <summary>
+    /// 退出播放后，如果工具模式是本插件自动切到画笔的，则恢复回播放前的光标模式，
+    /// 避免退出后仍停留在批注模式（同时恢复宿主的命中穿透状态）。
+    /// </summary>
+    private void RestoreHostToolModeAfterExit()
+    {
+        if (!_autoEnteredAnnotationMode) return;
+        _autoEnteredAnnotationMode = false;
+        var mainWindow = GetHostMainWindow();
+        if (mainWindow == null) return;
+
+        var previous = _toolModeBeforePresentation;
+        if (string.Equals(previous, "pen", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(previous, "color", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        RunOnHostUiThread(mainWindow, () =>
+        {
+            if (_presentationActive || _hostOverlayApplied) return;
+            ApplyHostAnnotationMode(mainWindow, enterAnnotation: false);
+        });
+    }
+
+    private bool ApplyHostAnnotationMode(Window mainWindow, bool enterAnnotation)
+    {
+        if (enterAnnotation)
+        {
+            // 优先复用宿主画笔按钮入口：同时修正透明命中、画布可命中以及工具栏形态。
+            if (TryInvokeHostMethod(mainWindow, "PenIcon_Click", new object?[] { null, null }, out _))
+                return true;
+            if (TryInvokeHostMethod(mainWindow, "SetAnnotationModeFromAutomation", new object?[] { true }, out _))
+            {
+                TryInvokeHostMethod(mainWindow, "ApplyCursorInputRouting", Array.Empty<object?>(), out _);
+                return true;
+            }
+            return false;
+        }
+
+        if (TryInvokeHostMethod(mainWindow, "SetAnnotationModeFromAutomation", new object?[] { false }, out _))
+        {
+            TryInvokeHostMethod(mainWindow, "ApplyCursorInputRouting", Array.Empty<object?>(), out _);
+            return true;
+        }
+        return TryInvokeHostMethod(mainWindow, "CursorIcon_Click", new object?[] { null, null }, out _);
     }
 }
 

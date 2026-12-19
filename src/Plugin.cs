@@ -31,11 +31,19 @@ public sealed partial class Plugin : PluginBase
     private int _currentPresentationPage;
     private bool _wasFullscreen;
     private int _ending;
+    private HostInkPageBridge? _hostInkBridge;
+    private int _floatingBarRestoreVersion;
     private FrameworkElement? _hostBackgroundCover;
     private Visibility _savedBackgroundCoverVisibility;
     private bool _savedTopMost;
     private bool _floatingBarFoldedBeforePresentation;
+    private bool _floatingBarContentCollapsedBeforePresentation;
+    private Visibility? _viewboxFloatingBarVisibilityBeforePresentation;
+    private Visibility? _floatingBarUiVisibilityBeforePresentation;
+    private bool _floatingBarUiHitTestBeforePresentation;
+    private bool _idleMiniBarActiveBeforePresentation;
     private bool _hostOverlayApplied;
+    private bool _loggedFoldedRestore;
     private SeewoAuthManager? _seewoAuthManager;
     private SeewoApiClient? _seewoApiClient;
     private SeewoDownloader? _seewoDownloader;
@@ -607,6 +615,12 @@ public sealed partial class Plugin : PluginBase
         _currentPresentationPage = descriptor.CurrentPage;
         _ending = 0;
         _window?.SetFullscreen(true);
+
+        // 旧宿主不会为外部演示源按页保存/清屏墨迹（且没有外部批注接管），需要插件代为切换宿主画布墨迹。
+        BeginHostInkPageBridge(_currentPresentationPage);
+        if (Settings.AutoEnterAnnotationMode)
+            EnterHostAnnotationModeOnBegin();
+
         _host?.Log("ENBX presentation active; host PPT controls should now be visible.");
     }
 
@@ -663,11 +677,49 @@ public sealed partial class Plugin : PluginBase
         _webView?.ToggleThumbnails(side);
     }
 
-    /// <summary>同步放映页码；墨迹分页由 Web 管理。</summary>
+    /// <summary>同步放映页码并切换宿主画布墨迹（外部批注未接管时按页保存/恢复/锁定）。</summary>
     private void SwitchInkPage(int page)
     {
         if (page <= 0 || page == _currentPresentationPage) return;
         _currentPresentationPage = page;
+        if (!_externalAnnotationActive)
+            _hostInkBridge?.SwitchPage(page);
+    }
+
+    /// <summary>
+    /// 旧宿主（无外部批注接管，如 SDK 1.8.1.2）播放 ENBX 时，宿主不会替外部演示源清屏翻页，
+    /// 上一页批注会残留在下一页。这里启用按页墨迹桥：进入时保存桌面页墨迹并切到起始页，
+    /// 翻页时保存当前页、清屏、恢复目标页并锁定该页墨迹。
+    /// </summary>
+    private void BeginHostInkPageBridge(int firstPage)
+    {
+        if (_externalAnnotationActive) return;
+        if (_window?.IsWhiteboardMode == true) return;
+        var mainWindow = GetHostMainWindow();
+        if (mainWindow == null) return;
+
+        RunOnHostUiThread(mainWindow, () =>
+        {
+            if (_externalAnnotationActive || !_presentationActive) return;
+            if (_window?.IsWhiteboardMode == true) return;
+            _hostInkBridge ??= new HostInkPageBridge(this);
+            if (_hostInkBridge.Attach(mainWindow))
+                _hostInkBridge.BeginDocument(Math.Max(1, firstPage));
+            else
+                _hostInkBridge = null;
+        });
+    }
+
+    private void EndHostInkPageBridge()
+    {
+        var bridge = _hostInkBridge;
+        if (bridge == null) return;
+        var mainWindow = GetHostMainWindow();
+        if (mainWindow != null)
+            RunOnHostUiThread(mainWindow, () => bridge.EndDocument());
+        else
+            bridge.EndDocument();
+        _hostInkBridge = null;
     }
 
     private async Task EndPresentationAsync()
@@ -689,6 +741,8 @@ public sealed partial class Plugin : PluginBase
         finally
         {
             _presentationActive = false;
+            EndHostInkPageBridge();
+            _externalAnnotationActive = false;
             _annotationDescriptor = null;
             _annotationState = null;
             _annotationSessionId = "";
@@ -698,6 +752,7 @@ public sealed partial class Plugin : PluginBase
             _presentationWindow?.Hide();
             SetHostOverlay(false);
             _window?.SetFullscreen(_wasFullscreen);
+            RestoreHostToolModeAfterExit();
             ScheduleHostFloatingBarRestore();
             lock (_navigationLock)
             {
@@ -726,21 +781,23 @@ public sealed partial class Plugin : PluginBase
     }
 
     /// <summary>
-    /// 外部演示源退出后，把宿主浮动栏恢复到播放前的形态。
+    /// 外部演示源退出后，把宿主浮动栏恢复到播放前的形态，并在随后几秒内持续复查。
     /// 宿主只为真实 PowerPoint 放映提供退出收尾（收纳/展开收敛与桌面落位）；外部演示源退出
     /// 只清理 PPT 界面状态，不处理浮动栏，而插件又是在宿主清理之后才恢复全屏、置顶和背景遮罩。
-    /// 这里等宿主退出收尾（含工作区尺寸还原等 ApplicationIdle 任务）跑完后再收敛一次，
-    /// 避免退出后浮动栏停留在收纳态、被隐藏或停在放映档位置。
+    /// 宿主的自动收纳定时器（500ms）与异步退出收尾仍可能在稍后把浮动栏收起或隐藏，
+    /// 因此这里以短间隔持续校正一段时间，直到状态稳定或用户手动收起为止。
     /// </summary>
     private void ScheduleHostFloatingBarRestore()
     {
         var mainWindow = GetHostMainWindow();
         if (mainWindow == null) return;
 
+        _loggedFoldedRestore = false;
+        var version = Interlocked.Increment(ref _floatingBarRestoreVersion);
         try
         {
             mainWindow.Dispatcher.BeginInvoke(
-                new Action(() => RestoreHostFloatingBarAfterExit(mainWindow)),
+                new Action(() => _ = RunHostFloatingBarRestoreAsync(mainWindow, version)),
                 System.Windows.Threading.DispatcherPriority.ApplicationIdle);
         }
         catch (Exception ex)
@@ -749,49 +806,282 @@ public sealed partial class Plugin : PluginBase
         }
     }
 
-    private void RestoreHostFloatingBarAfterExit(Window mainWindow)
+    private async Task RunHostFloatingBarRestoreAsync(Window mainWindow, int version)
     {
-        try
+        const int maxChecks = 24;
+        var interval = TimeSpan.FromMilliseconds(250);
+        for (var check = 0; check < maxChecks; check++)
         {
-            // 退出后可能马上又开始了新的放映，交给新的会话处理。
+            if (version != Volatile.Read(ref _floatingBarRestoreVersion)) return;
             if (_presentationActive || _hostOverlayApplied) return;
-            if (_window == null) return;
-            if (_window.IsWhiteboardMode) return;
 
-            var folded = TryGetHostFloatingBarFolded(mainWindow);
-            if (!folded.HasValue) return;
-
-            if (folded.Value && !_floatingBarFoldedBeforePresentation)
+            try
             {
-                // 播放前是展开态，退出后却变成收纳态：走宿主公开的展开入口恢复展开与桌面落位。
-                _host?.Log("Host floating bar was folded after presentation exit; restoring expanded state.");
-                _window.Expand();
+                bool stop;
+                if (mainWindow.Dispatcher.CheckAccess())
+                    stop = RestoreHostFloatingBarAfterExit(mainWindow, check == 0, version);
+                else
+                    stop = (bool)mainWindow.Dispatcher.Invoke(
+                        () => RestoreHostFloatingBarAfterExit(mainWindow, check == 0, version));
+                if (stop) return;
+            }
+            catch (Exception ex)
+            {
+                _host?.LogError("Failed to restore host floating bar after presentation exit.", ex);
                 return;
             }
 
-            // 形态与播放前一致时仍调用宿主自己的退出落位收尾：
-            // 修正展开态被隐藏/停在放映档位置，以及收纳态外观不完整的情况。
-            ApplyHostFloatingBarFinalPosition(mainWindow);
-        }
-        catch (Exception ex)
-        {
-            _host?.LogError("Failed to restore host floating bar after presentation exit.", ex);
+            try { await Task.Delay(interval); } catch { return; }
         }
     }
 
-    private static void ApplyHostFloatingBarFinalPosition(Window mainWindow)
+    /// <summary>返回 true 表示停止后续复查（已稳定、用户接管或环境不再适用）。</summary>
+    private bool RestoreHostFloatingBarAfterExit(Window mainWindow, bool firstPass, int version)
+    {
+        if (version != _floatingBarRestoreVersion) return true;
+        // 退出后可能马上又开始了新的放映，交给新的会话处理。
+        if (_presentationActive || _hostOverlayApplied) return true;
+        if (_window == null) return true;
+        if (_window.IsWhiteboardMode) return true;
+
+        var folded = TryGetHostFloatingBarFolded(mainWindow);
+        if (!folded.HasValue) return true;
+
+        if (folded.Value)
+        {
+            // 用户主动收起浮动栏：尊重用户操作并停止自动恢复。
+            if (GetHostMemberValue(mainWindow, "foldFloatingBarByUser") is bool byUser && byUser)
+                return true;
+
+            if (!_floatingBarFoldedBeforePresentation)
+            {
+                if (!_loggedFoldedRestore)
+                {
+                    _loggedFoldedRestore = true;
+                    _host?.Log("Host floating bar was folded after presentation exit; restoring expanded state.");
+                }
+                // 清掉宿主“禁止自动展开”标记，避免刚展开又被退出收纳逻辑拉回去。
+                SetHostBoolMember(mainWindow, "_holdFoldAgainstAutoUnfold", false);
+                if (!TryInvokeHostMethod(mainWindow, "UnFoldFloatingBarByCode", Array.Empty<object?>(), out _))
+                {
+                    if (!TryInvokeHostMethod(mainWindow, "UnFoldFloatingBar", new object?[] { null }, out _))
+                        _window.Expand();
+                }
+                return false;
+            }
+
+            // 播放前就是收纳态：只需保证收纳外观完整。
+            EnsureHostFoldedAppearance(mainWindow);
+            return false;
+        }
+
+        if (_floatingBarFoldedBeforePresentation && firstPass)
+        {
+            // 播放前已收纳，退出后却被展开：交还宿主按其规则重新收纳。
+            if (TryInvokeHostMethod(mainWindow, "FoldFloatingBarByCode", new object?[] { false, false }, out _))
+                return false;
+        }
+
+        // 播放前未收起工具栏内容，退出后却被收起：恢复展开的内容。
+        if (!_floatingBarContentCollapsedBeforePresentation &&
+            GetHostToolbarRegistryValue(mainWindow, "IsContentCollapsedByUser") is bool contentCollapsed && contentCollapsed)
+        {
+            _host?.Log("Host floating bar content was collapsed after presentation exit; restoring expanded content.");
+            RestoreHostFloatingBarContent(mainWindow);
+        }
+
+        var idleMiniBarActive = GetHostMemberValue(mainWindow, "_idleMiniBarActive") is bool idle && idle;
+        if (idleMiniBarActive)
+        {
+            // 闲置迷你栏会刻意隐藏完整浮动栏（只显示迷你栏）。若播放前并非迷你栏状态，
+            // 说明退出后工具模式落到了光标导致进入迷你栏；尝试恢复播放前的画笔模式。
+            if (!_idleMiniBarActiveBeforePresentation &&
+                (string.Equals(_toolModeBeforePresentation, "pen", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(_toolModeBeforePresentation, "color", StringComparison.OrdinalIgnoreCase)))
+            {
+                ApplyHostAnnotationMode(mainWindow, enterAnnotation: true);
+            }
+            return false;
+        }
+
+        // 恢复浮动栏主体可见性与落位（仅在偏离时触发，避免反复重放落位动画）。
+        var viewbox = GetHostMemberValue(mainWindow, "ViewboxFloatingBar") as FrameworkElement;
+        var expectedVisibility = _viewboxFloatingBarVisibilityBeforePresentation ?? Visibility.Visible;
+        if (firstPass)
+        {
+            InvokeHostFinalPosition(mainWindow);
+        }
+        else if (viewbox != null && expectedVisibility == Visibility.Visible && viewbox.Visibility != Visibility.Visible)
+        {
+            _host?.Log($"Host floating bar is hidden after presentation exit (visibility={viewbox.Visibility}); restoring.");
+            InvokeHostFinalPosition(mainWindow);
+            if (viewbox.Visibility != Visibility.Visible)
+            {
+                viewbox.Visibility = Visibility.Visible;
+                viewbox.UpdateLayout();
+            }
+        }
+
+        var barUi = GetHostMemberValue(mainWindow, "FloatingbarUIForInkReplay") as FrameworkElement;
+        if (barUi != null && _floatingBarUiVisibilityBeforePresentation == Visibility.Visible &&
+            barUi.Visibility != Visibility.Visible)
+        {
+            barUi.Visibility = Visibility.Visible;
+            barUi.IsHitTestVisible = _floatingBarUiHitTestBeforePresentation;
+        }
+
+        return false;
+    }
+
+    private void EnsureHostFoldedAppearance(Window mainWindow)
+    {
+        var absent = false;
+        if (TryInvokeHostMethod(mainWindow, "IsFloatingBarUiAbsentFromScreens", Array.Empty<object?>(), out var result) &&
+            result is bool flag)
+            absent = flag;
+        else
+        {
+            var viewbox = GetHostMemberValue(mainWindow, "ViewboxFloatingBar") as FrameworkElement;
+            absent = viewbox == null || viewbox.Visibility != Visibility.Visible;
+        }
+
+        if (absent)
+            TryInvokeHostMethod(mainWindow, "RestoreFoldedAppearance", Array.Empty<object?>(), out _);
+    }
+
+    private void InvokeHostFinalPosition(Window mainWindow)
+    {
+        if (TryInvokeHostMethod(mainWindow, "ApplyFloatingBarFinalPosition", Array.Empty<object?>(), out _))
+            return;
+        var viewbox = GetHostMemberValue(mainWindow, "ViewboxFloatingBar") as FrameworkElement;
+        if (viewbox != null && viewbox.Visibility != Visibility.Visible)
+        {
+            viewbox.Visibility = Visibility.Visible;
+            viewbox.UpdateLayout();
+        }
+    }
+
+    private void RestoreHostFloatingBarContent(Window mainWindow)
+    {
+        if (TryInvokeHostMethod(mainWindow, "SetFloatingBarContentVisibility", new object?[] { true }, out _))
+            return;
+        if (SetHostToolbarRegistryBool(mainWindow, "IsContentCollapsedByUser", false))
+            TryInvokeHostMethod(mainWindow, "UpdateToolbarComponentVisibility", Array.Empty<object?>(), out _);
+    }
+
+    private void RunOnHostUiThread(Window mainWindow, Action action)
     {
         try
         {
-            var method = mainWindow.GetType().GetMethod(
-                "ApplyFloatingBarFinalPosition",
-                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-                null,
-                Type.EmptyTypes,
-                null);
-            method?.Invoke(mainWindow, null);
+            if (mainWindow.Dispatcher.CheckAccess()) action();
+            else mainWindow.Dispatcher.Invoke(action);
+        }
+        catch (Exception ex)
+        {
+            _host?.LogError("Failed to run ENBX host UI action.", ex);
+        }
+    }
+
+    private static object? GetHostMemberValue(object target, string name)
+    {
+        try
+        {
+            const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            var type = target.GetType();
+            var property = type.GetProperty(name, Flags);
+            if (property != null && property.CanRead && property.GetIndexParameters().Length == 0)
+                return property.GetValue(target);
+            return type.GetField(name, Flags)?.GetValue(target);
+        }
+        catch { return null; }
+    }
+
+    private static bool SetHostBoolMember(object target, string name, bool value)
+    {
+        try
+        {
+            const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            var type = target.GetType();
+            var field = type.GetField(name, Flags);
+            if (field != null && field.FieldType == typeof(bool) && !field.IsInitOnly)
+            {
+                field.SetValue(target, value);
+                return true;
+            }
+            var property = type.GetProperty(name, Flags);
+            if (property != null && property.CanWrite && property.PropertyType == typeof(bool) &&
+                property.GetIndexParameters().Length == 0)
+            {
+                property.SetValue(target, value);
+                return true;
+            }
         }
         catch { }
+        return false;
+    }
+
+    private bool TryInvokeHostMethod(object target, string name, object?[] args, out object? result)
+    {
+        result = null;
+        try
+        {
+            const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            foreach (var method in target.GetType().GetMethods(Flags))
+            {
+                if (!string.Equals(method.Name, name, StringComparison.Ordinal)) continue;
+                var parameters = method.GetParameters();
+                if (parameters.Length != args.Length) continue;
+                var matched = true;
+                for (var i = 0; i < parameters.Length; i++)
+                {
+                    var arg = args[i];
+                    if (arg == null)
+                    {
+                        if (parameters[i].ParameterType.IsValueType) { matched = false; break; }
+                    }
+                    else if (!parameters[i].ParameterType.IsInstanceOfType(arg))
+                    {
+                        matched = false;
+                        break;
+                    }
+                }
+                if (!matched) continue;
+
+                var value = method.Invoke(target, args);
+                if (value is Task task)
+                    _ = task.ContinueWith(t => { var ignored = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                result = value;
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _host?.Log($"ENBX host call '{name}' failed: {ex.Message}");
+        }
+        return false;
+    }
+
+    private static object? GetHostToolbarRegistryValue(Window mainWindow, string propertyName)
+    {
+        try
+        {
+            var type = mainWindow.GetType().Assembly.GetType("Ink_Canvas.Controls.Toolbar.FloatingToolbar.ToolbarRegistry");
+            return type?.GetProperty(propertyName, BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+        }
+        catch { return null; }
+    }
+
+    private static bool SetHostToolbarRegistryBool(Window mainWindow, string propertyName, bool value)
+    {
+        try
+        {
+            var type = mainWindow.GetType().Assembly.GetType("Ink_Canvas.Controls.Toolbar.FloatingToolbar.ToolbarRegistry");
+            var property = type?.GetProperty(propertyName, BindingFlags.Public | BindingFlags.Static);
+            if (property == null || !property.CanWrite || property.PropertyType != typeof(bool)) return false;
+            property.SetValue(null, value);
+            return true;
+        }
+        catch { return false; }
     }
 
     private void OnPresentationEnded(string sourceId)
@@ -829,8 +1119,20 @@ public sealed partial class Plugin : PluginBase
                 _hostBackgroundCover.Visibility = Visibility.Collapsed;
             }
 
-            // 记录播放前浮动栏的收纳形态：退出后宿主不会像真实 PPT 那样替外部演示源收尾浮动栏。
+            // 记录播放前浮动栏的形态：退出后宿主不会像真实 PPT 那样替外部演示源收尾浮动栏。
             _floatingBarFoldedBeforePresentation = TryGetHostFloatingBarFolded(mainWindow) ?? false;
+            _floatingBarContentCollapsedBeforePresentation =
+                GetHostToolbarRegistryValue(mainWindow, "IsContentCollapsedByUser") is bool contentCollapsed && contentCollapsed;
+            _viewboxFloatingBarVisibilityBeforePresentation =
+                (GetHostMemberValue(mainWindow, "ViewboxFloatingBar") as FrameworkElement)?.Visibility;
+            var barUi = GetHostMemberValue(mainWindow, "FloatingbarUIForInkReplay") as FrameworkElement;
+            _floatingBarUiVisibilityBeforePresentation = barUi?.Visibility;
+            _floatingBarUiHitTestBeforePresentation = barUi?.IsHitTestVisible ?? true;
+            _idleMiniBarActiveBeforePresentation =
+                GetHostMemberValue(mainWindow, "_idleMiniBarActive") is bool idleMiniBarActive && idleMiniBarActive;
+            _toolModeBeforePresentation = GetHostMemberValue(mainWindow, "_currentToolMode") as string;
+            // 取消上一次退出后仍可能运行中的恢复复查。
+            Interlocked.Increment(ref _floatingBarRestoreVersion);
 
             // 播放期间让 ICC-CE 保持置顶：网页窗口是普通（非置顶）窗口，
             // 这样宿主的工具栏与 PPT 翻页条一定不会被网页窗口遮挡。
