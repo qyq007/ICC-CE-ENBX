@@ -873,12 +873,18 @@ public sealed partial class Plugin : PluginBase
     }
 }
 
+public sealed class EnbxAnnotationStatusMessage
+{
+    public string Tool { get; set; } = "play";
+    public bool Frozen { get; set; }
+}
+
 public sealed class EnbxWebMessage
 {
     public int ProtocolVersion { get; set; }
     public bool CanUndo { get; set; }
     public bool CanRedo { get; set; }
-    public PresentationAnnotationStatus? State { get; set; }
+    public EnbxAnnotationStatusMessage? State { get; set; }
     public bool Success { get; set; }
     public string SessionId { get; set; } = "";
     public string Type { get; set; } = "";
