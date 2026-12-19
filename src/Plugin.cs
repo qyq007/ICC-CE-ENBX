@@ -34,6 +34,7 @@ public sealed partial class Plugin : PluginBase
     private FrameworkElement? _hostBackgroundCover;
     private Visibility _savedBackgroundCoverVisibility;
     private bool _savedTopMost;
+    private bool _floatingBarFoldedBeforePresentation;
     private bool _hostOverlayApplied;
     private SeewoAuthManager? _seewoAuthManager;
     private SeewoApiClient? _seewoApiClient;
@@ -594,6 +595,10 @@ public sealed partial class Plugin : PluginBase
         {
             _host?.Log("Begin presentation rejected by host.");
             _webView.SetViewerVisible(false);
+            // 开始被宿主拒绝时也要撤回提前进入的透明覆盖层，否则窗口与遮罩会残留。
+            _presentationWindow?.Hide();
+            SetHostOverlay(false);
+            _window?.SetFullscreen(_wasFullscreen);
             return;
         }
 
@@ -693,6 +698,7 @@ public sealed partial class Plugin : PluginBase
             _presentationWindow?.Hide();
             SetHostOverlay(false);
             _window?.SetFullscreen(_wasFullscreen);
+            ScheduleHostFloatingBarRestore();
             lock (_navigationLock)
             {
                 foreach (var request in _navigationRequests.Values)
@@ -701,6 +707,91 @@ public sealed partial class Plugin : PluginBase
             }
             _ending = 0;
         }
+    }
+
+    /// <summary>读取宿主浮动栏当前是否处于收纳（折叠）状态；宿主没有该字段时返回 null。</summary>
+    private static bool? TryGetHostFloatingBarFolded(Window mainWindow)
+    {
+        try
+        {
+            var field = mainWindow.GetType().GetField(
+                "isFloatingBarFolded",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            if (field != null && field.FieldType == typeof(bool) &&
+                field.GetValue(mainWindow) is bool folded)
+                return folded;
+        }
+        catch { }
+        return null;
+    }
+
+    /// <summary>
+    /// 外部演示源退出后，把宿主浮动栏恢复到播放前的形态。
+    /// 宿主只为真实 PowerPoint 放映提供退出收尾（收纳/展开收敛与桌面落位）；外部演示源退出
+    /// 只清理 PPT 界面状态，不处理浮动栏，而插件又是在宿主清理之后才恢复全屏、置顶和背景遮罩。
+    /// 这里等宿主退出收尾（含工作区尺寸还原等 ApplicationIdle 任务）跑完后再收敛一次，
+    /// 避免退出后浮动栏停留在收纳态、被隐藏或停在放映档位置。
+    /// </summary>
+    private void ScheduleHostFloatingBarRestore()
+    {
+        var mainWindow = GetHostMainWindow();
+        if (mainWindow == null) return;
+
+        try
+        {
+            mainWindow.Dispatcher.BeginInvoke(
+                new Action(() => RestoreHostFloatingBarAfterExit(mainWindow)),
+                System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        }
+        catch (Exception ex)
+        {
+            _host?.LogError("Failed to schedule floating bar restore after presentation exit.", ex);
+        }
+    }
+
+    private void RestoreHostFloatingBarAfterExit(Window mainWindow)
+    {
+        try
+        {
+            // 退出后可能马上又开始了新的放映，交给新的会话处理。
+            if (_presentationActive || _hostOverlayApplied) return;
+            if (_window == null) return;
+            if (_window.IsWhiteboardMode) return;
+
+            var folded = TryGetHostFloatingBarFolded(mainWindow);
+            if (!folded.HasValue) return;
+
+            if (folded.Value && !_floatingBarFoldedBeforePresentation)
+            {
+                // 播放前是展开态，退出后却变成收纳态：走宿主公开的展开入口恢复展开与桌面落位。
+                _host?.Log("Host floating bar was folded after presentation exit; restoring expanded state.");
+                _window.Expand();
+                return;
+            }
+
+            // 形态与播放前一致时仍调用宿主自己的退出落位收尾：
+            // 修正展开态被隐藏/停在放映档位置，以及收纳态外观不完整的情况。
+            ApplyHostFloatingBarFinalPosition(mainWindow);
+        }
+        catch (Exception ex)
+        {
+            _host?.LogError("Failed to restore host floating bar after presentation exit.", ex);
+        }
+    }
+
+    private static void ApplyHostFloatingBarFinalPosition(Window mainWindow)
+    {
+        try
+        {
+            var method = mainWindow.GetType().GetMethod(
+                "ApplyFloatingBarFinalPosition",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                null,
+                Type.EmptyTypes,
+                null);
+            method?.Invoke(mainWindow, null);
+        }
+        catch { }
     }
 
     private void OnPresentationEnded(string sourceId)
@@ -737,6 +828,9 @@ public sealed partial class Plugin : PluginBase
                 _savedBackgroundCoverVisibility = _hostBackgroundCover.Visibility;
                 _hostBackgroundCover.Visibility = Visibility.Collapsed;
             }
+
+            // 记录播放前浮动栏的收纳形态：退出后宿主不会像真实 PPT 那样替外部演示源收尾浮动栏。
+            _floatingBarFoldedBeforePresentation = TryGetHostFloatingBarFolded(mainWindow) ?? false;
 
             // 播放期间让 ICC-CE 保持置顶：网页窗口是普通（非置顶）窗口，
             // 这样宿主的工具栏与 PPT 翻页条一定不会被网页窗口遮挡。
